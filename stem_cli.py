@@ -1,23 +1,20 @@
 """
 stem_cli.py
 -----------
-General-purpose entry point: stems whatever Amharic word(s) or sentence(s)
-you give it.
 
-Usage:
-    # Single word or quoted sentence as an argument
-    python3 stem_cli.py "በቤታችን እንደምንም ተማርን"
+Command-line interface for the Amharic stemmer.
 
-    # Interactive mode — type words/sentences, one per line, Ctrl+D to exit
-    python3 stem_cli.py
+Examples:
 
-    # From a text file, one line at a time
-    python3 stem_cli.py --file mytext.txt
+    python stem_cli.py "በቤታችን"
 
-Optional dictionary verification:
-    python3 stem_cli.py --lexicon stems.txt "ትምህርታችንን"
-    (stems.txt: one known valid stem per line — enables the over-stemming
-    back-off described in stemmer.py / README.md)
+    python stem_cli.py "ቤቶች"
+
+    python stem_cli.py --lexicon stems.txt "ትምህርታችን"
+
+    python stem_cli.py --file input.txt
+
+    python stem_cli.py --aggressive-fusion "ቤቱ"
 """
 
 import argparse
@@ -25,54 +22,156 @@ import sys
 
 from stemmer import stem_word
 from tokenize import tokenize
+from lexicon import load_lexicon
 
 
-def load_lexicon(path: str) -> set:
-    with open(path, encoding="utf-8") as f:
-        return {line.strip() for line in f if line.strip()}
+def stem_line(
+    line: str,
+    lexicon: set[str] | None,
+    aggressive_fusion: bool = False,
+) -> None:
 
+    tokens = tokenize(line)
 
-def stem_line(line: str, lexicon, aggressive_fusion=False) -> None:
-    for token in tokenize(line):
-        result = stem_word(token, lexicon=lexicon, aggressive_fusion=aggressive_fusion)
-        affixes = result.prefixes_removed + result.suffixes_removed
-        affix_note = f"  (removed: {', '.join(affixes)})" if affixes else ""
-        print(f"{result.original}  ->  {result.stem}{affix_note}")
+    for token in tokens:
+
+        result = stem_word(
+            token,
+            lexicon=lexicon,
+            aggressive_fusion=aggressive_fusion,
+        )
+
+        removed = (
+            result.prefixes_removed
+            +
+            result.suffixes_removed
+        )
+
+        if removed:
+
+            note = f"  (removed: {', '.join(removed)})"
+
+        else:
+
+            note = ""
+
+        print(
+            f"{result.original} -> "
+            f"{result.stem}"
+            f"{note}"
+        )
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Stem Amharic word(s) or sentence(s).")
-    parser.add_argument("text", nargs="?", help="A word or sentence to stem. If omitted, reads interactively.")
-    parser.add_argument("--file", help="Path to a text file to stem, one line at a time.")
-    parser.add_argument("--lexicon", help="Path to a newline-delimited list of known valid stems, "
-                                           "enabling dictionary-backed over-stemming correction.")
-    parser.add_argument("--aggressive-fusion", action="store_true",
-                         help="Attempt to reverse fully-absorbed suffix fusion (e.g. ቤቱ -> ቤት) even "
-                              "without a lexicon to confirm it. Higher risk of false positives — "
-                              "see fusion.py for why.")
+
+    parser = argparse.ArgumentParser(
+        description="Stem Amharic words or sentences."
+    )
+
+    parser.add_argument(
+        "text",
+        nargs="?",
+        help="Word or sentence to stem.",
+    )
+
+    parser.add_argument(
+        "--file",
+        help="Text file to stem.",
+    )
+
+    parser.add_argument(
+        "--lexicon",
+        help="File containing one valid stem per line.",
+    )
+
+    parser.add_argument(
+        "--aggressive-fusion",
+        action="store_true",
+        help=(
+            "Enable potentially risky fusion restoration "
+            "without requiring lexicon confirmation."
+        ),
+    )
+
     args = parser.parse_args()
 
-    lexicon = load_lexicon(args.lexicon) if args.lexicon else None
+    lexicon = None
+
+    if args.lexicon:
+
+        try:
+
+            lexicon = load_lexicon(args.lexicon)
+
+        except FileNotFoundError:
+
+            print(
+                f"Error: lexicon file not found: {args.lexicon}",
+                file=sys.stderr,
+            )
+
+            sys.exit(1)
 
     if args.file:
-        with open(args.file, encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    stem_line(line, lexicon, args.aggressive_fusion)
+
+        try:
+
+            with open(
+                args.file,
+                encoding="utf-8",
+            ) as file:
+
+                for line in file:
+
+                    if line.strip():
+
+                        stem_line(
+                            line,
+                            lexicon,
+                            args.aggressive_fusion,
+                        )
+
+        except FileNotFoundError:
+
+            print(
+                f"Error: file not found: {args.file}",
+                file=sys.stderr,
+            )
+
+            sys.exit(1)
+
         return
 
     if args.text:
-        stem_line(args.text, lexicon, args.aggressive_fusion)
+
+        stem_line(
+            args.text,
+            lexicon,
+            args.aggressive_fusion,
+        )
+
         return
 
-    # Interactive mode
-    print("Enter Amharic word(s) or a sentence (Ctrl+D to exit):")
+    print(
+        "Enter Amharic word(s) or sentence "
+        "(Ctrl+D to exit):"
+    )
+
     try:
+
         for line in sys.stdin:
+
             if line.strip():
-                stem_line(line, lexicon, args.aggressive_fusion)
+
+                stem_line(
+                    line,
+                    lexicon,
+                    args.aggressive_fusion,
+                )
+
     except KeyboardInterrupt:
-        pass
+
+        print()
 
 
 if __name__ == "__main__":

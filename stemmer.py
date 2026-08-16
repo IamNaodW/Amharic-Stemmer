@@ -1,37 +1,13 @@
-"""
-stemmer.py
-----------
-An iterative, longest-match, rule-based Amharic stemmer.
-
-Design (matches the approach used in published Amharic/Tigrinya/Afaan Oromo
-stemmers):
-    1. Normalize the word (fold homophone Fidel variants).
-    2. Check the negative circumfix pair first (አል-...-ም / አይ-...-ም), since
-       stripping the prefix and suffix independently, in the wrong order,
-       can produce an invalid remainder.
-    3. Iteratively strip prefixes: at each step, try the longest matching
-       prefix in the rule table; stop when no prefix matches or the
-       remaining string would drop below MIN_STEM_LENGTH.
-    4. Iteratively strip suffixes the same way.
-    5. (Optional hook) verify the candidate stem against a reference
-       dictionary; if it's not a real stem, back off one step. This is
-       stubbed here — plug in a lexicon set when you have one.
-
-Returns both the stem and the list of affixes removed, so you can inspect
-*why* a word was stemmed the way it was — essential for debugging rule
-conflicts and for computing over-/under-stemming error rates later.
-"""
-
 from dataclasses import dataclass, field
 from typing import Optional
 
 from normalize import normalize
 from affixes import PREFIXES, SUFFIXES, NEGATIVE_CIRCUMFIX
-from fusion import restore_after_suffix, resolve_implicit_fusion
+from fusion import restore_after_suffix, resolve_implicit_fusion, try_plural_defusion
 
-MIN_STEM_LENGTH = 2  # in Fidel characters (each is a whole syllable)
+MIN_STEM_LENGTH = 2
 MAX_PREFIX_STRIPS = 2
-MAX_SUFFIX_STRIPS = 3
+MAX_SUFFIX_STRIPS = 4
 
 
 @dataclass
@@ -43,107 +19,153 @@ class StemResult:
     suffixes_removed: list = field(default_factory=list)
 
 
-def _strip_negative_circumfix(word: str) -> tuple[str, Optional[str], Optional[str]]:
-    """Check the negative prefix/suffix pair as a single combined rule."""
-    for pre, suf in NEGATIVE_CIRCUMFIX:
-        if word.startswith(pre) and word.endswith(suf):
-            remainder = word[len(pre):len(word) - len(suf)]
-            if len(remainder) >= MIN_STEM_LENGTH:
-                return remainder, pre, suf
+def remove_prefix(word, prefix):
+    if not word.startswith(prefix):
+        return None
+    remainder = word[len(prefix):]
+    if len(remainder) < MIN_STEM_LENGTH:
+        return None
+    return remainder
+
+
+def remove_suffix(word, suffix):
+    if not word.endswith(suffix):
+        return None
+    remainder = word[:-len(suffix)]
+    if len(remainder) < MIN_STEM_LENGTH:
+        return None
+    return remainder
+
+
+def strip_negative_circumfix(word):
+    for prefix, suffix in NEGATIVE_CIRCUMFIX:
+        if not word.startswith(prefix):
+            continue
+        if not word.endswith(suffix):
+            continue
+        remainder = word[len(prefix):len(word) - len(suffix)]
+        if len(remainder) < MIN_STEM_LENGTH:
+            continue
+        return remainder, prefix, suffix
     return word, None, None
 
 
-def _strip_longest(word: str, affix_list, from_start: bool):
-    """Try the longest matching affix from affix_list. Returns (remainder, affix_or_None)."""
-    for affix in affix_list:  # already sorted longest-first
-        if from_start and word.startswith(affix):
-            remainder = word[len(affix):]
-        elif not from_start and word.endswith(affix):
-            remainder = word[: len(word) - len(affix)]
-        else:
-            continue
-        if len(remainder) >= MIN_STEM_LENGTH:
-            return remainder, affix
-    return word, None
+def strip_prefixes(word):
+    current = word
+    removed = []
+    for _ in range(MAX_PREFIX_STRIPS):
+        matched = False
+        for prefix in PREFIXES:
+            remainder = remove_prefix(current, prefix)
+            if remainder is None:
+                continue
+            current = remainder
+            removed.append(prefix)
+            matched = True
+            break
+        if not matched:
+            break
+    return current, removed
 
 
-def is_valid_stem(stem: str, lexicon: Optional[set] = None) -> bool:
-    """
-    Dictionary-verification hook. Without a lexicon this always returns True
-    (pure affix-stripping mode). Pass a set of known stems/roots to enable
-    dictionary-backed verification, which published Amharic/Tigrinya
-    stemmers use to reduce over-stemming.
-    """
-    if lexicon is None:
-        return True
-    return stem in lexicon
+def strip_suffixes(word, lexicon=None, aggressive_fusion=False):
+    current = word
+    removed = []
+    # A single character we just restored via fusion — see below for why
+    # this needs to be protected from the generic suffix list on the very
+    # next pass only.
+    protected_char = None
+
+    for _ in range(MAX_SUFFIX_STRIPS):
+        matched = False
+        fusion_applied = False
+
+        # 1. Generic suffix list FIRST, longest match first. This must run
+        #    before the dedicated plural detector below: the plural
+        #    suffix's own base character ዎ (as in literal ዎች/ኦች, e.g.
+        #    ተማሪዎች with no fusion involved) happens to itself be an
+        #    order-7 character in its row, purely coincidentally — so if
+        #    the defusion detector ran first it would misidentify ዎ as a
+        #    FUSED root consonant and wrongly "restore" it, turning
+        #    ተማሪዎች into ተማሪው instead of ተማሪ. Checking the exact literal
+        #    suffix first avoids that collision entirely.
+        for suffix in SUFFIXES:
+            if suffix == protected_char:
+                # Don't let a single-character generic suffix (like
+                # standalone "ት" meaning "her") re-consume the exact
+                # character we just restored via fusion on the previous
+                # pass — that's what caused አሸነጉሊት to get over-stripped
+                # down to አሸነጉሊ before this guard existed.
+                continue
+            remainder = remove_suffix(current, suffix)
+            if remainder is None:
+                continue
+            restored = restore_after_suffix(remainder, suffix)
+            fusion_applied = (restored != remainder)
+            current = restored
+            removed.append(suffix)
+            matched = True
+            break
+
+        if not matched:
+            # 2. Dedicated plural-fusion detector: [order-7 char][ች], e.g.
+            #    አያቶች -> አያት. Only tried once nothing literal matched —
+            #    see the note above for why the order matters.
+            plural_result = try_plural_defusion(current, MIN_STEM_LENGTH)
+            if plural_result is not None:
+                current = plural_result
+                removed.append("(plural fusion)")
+                matched = True
+                fusion_applied = True
+
+        if not matched:
+            # 3. Fully-absorbed fusion with no residual suffix character at
+            #    all, e.g. አሸንጉሊቶቿ -> ...ች (her dolls -> ...s, still needs
+            #    a further plural-defusion pass, which is exactly why this
+            #    lives INSIDE the loop now rather than running once at the
+            #    very end after the loop had already finished — running it
+            #    only once meant it could never hand its result back to the
+            #    plural detector above.
+            implicit_result = resolve_implicit_fusion(
+                current, lexicon=lexicon,
+                force=(aggressive_fusion and lexicon is None),
+            )
+            if implicit_result != current:
+                current = implicit_result
+                removed.append("(implicit fusion)")
+                matched = True
+                fusion_applied = True
+
+        if not matched:
+            break
+
+        protected_char = current[-1] if fusion_applied else None
+
+    return current, removed
 
 
-def stem_word(word: str, lexicon: Optional[set] = None, aggressive_fusion: bool = False) -> StemResult:
+def stem_word(word, lexicon=None, aggressive_fusion=False):
     original = word
-    word = normalize(word)
-
+    normalized = normalize(original)
+    current = normalized
     prefixes_removed = []
     suffixes_removed = []
 
-    # Step 1: negative circumfix, checked before generic stripping
-    word, neg_pre, neg_suf = _strip_negative_circumfix(word)
-    if neg_pre:
-        prefixes_removed.append(neg_pre)
-        suffixes_removed.append(neg_suf)
+    current, neg_prefix, neg_suffix = strip_negative_circumfix(current)
+    if neg_prefix is not None:
+        prefixes_removed.append(neg_prefix)
+        suffixes_removed.append(neg_suffix)
 
-    # Step 2: iterative prefix stripping
-    for _ in range(MAX_PREFIX_STRIPS):
-        # If the word as it stands is already a confirmed real stem, don't
-        # strip further — this is what prevents cases like ትምህርት (a noun
-        # that happens to start with a syllable that's also a verb prefix)
-        # from being over-stripped.
-        if lexicon is not None and is_valid_stem(word, lexicon):
-            break
-        new_word, affix = _strip_longest(word, PREFIXES, from_start=True)
-        if affix is None:
-            break
-        word = new_word
-        prefixes_removed.append(affix)
+    current, removed_prefixes = strip_prefixes(current)
+    prefixes_removed.extend(removed_prefixes)
 
-    # Step 3: iterative suffix stripping
-    for _ in range(MAX_SUFFIX_STRIPS):
-        if lexicon is not None and is_valid_stem(word, lexicon):
-            break
-        new_word, affix = _strip_longest(word, SUFFIXES, from_start=False)
-        if affix is None:
-            break
-        word = new_word
-        # Reverse any consonant-vowel fusion the suffix's removal exposed
-        # (e.g. ጎረቤታ -> ጎረቤት after stripping "ችን") — safe by default since
-        # it only fires immediately after a real suffix substring matched.
-        restored = restore_after_suffix(word, affix)
-        suffixes_removed.append(affix)
-        if restored != word:
-            # A fusion fix was applied — this is a strong signal we've hit
-            # the real root (e.g. ጎረቤት), so stop rather than risk the next
-            # iteration matching the restored final consonant against an
-            # unrelated suffix rule (ት also happens to be a valid suffix
-            # meaning "her", which caused exactly this over-strip before
-            # this guard was added).
-            word = restored
-            break
-        word = restored
-
-    # Step 4 (opt-in): fully-absorbed fusion with no residual suffix
-    # character at all (e.g. ቤቱ -> ቤት). Riskier, so only applied when a
-    # lexicon is available to confirm the restored form, or when explicitly
-    # requested via aggressive_fusion=True.
-    if lexicon is not None or aggressive_fusion:
-        restored = resolve_implicit_fusion(word, lexicon=lexicon, force=aggressive_fusion and lexicon is None)
-        if restored != word:
-            suffixes_removed.append("(implicit fusion)")
-            word = restored
+    current, removed_suffixes = strip_suffixes(
+        current, lexicon=lexicon, aggressive_fusion=aggressive_fusion,
+    )
+    suffixes_removed.extend(removed_suffixes)
 
     return StemResult(
-        original=original,
-        normalized=normalize(original),
-        stem=word,
-        prefixes_removed=prefixes_removed,
-        suffixes_removed=suffixes_removed,
+        original=original, normalized=normalized, stem=current,
+        prefixes_removed=prefixes_removed, suffixes_removed=suffixes_removed,
     )
+    
